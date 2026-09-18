@@ -4,8 +4,17 @@
 resolve_* сначала смотрит гибрид, потом legacy. migrate_legacy только копирует.
 Переключение записей на гибрид — в Фазе 6 (упаковка).
 """
+import os
 import shutil
 from pathlib import Path
+
+
+def _private_chmod(path, mode):
+    """Best-effort приватные права (POSIX). На Windows chmod частичный — не падаем."""
+    try:
+        os.chmod(path, mode)
+    except Exception:
+        pass
 
 HYBRID_DIR_NAME = ".eyeconnect_hybrid"
 LEGACY_EYE_NAME = ".eyeconnect"
@@ -26,7 +35,8 @@ def hybrid_dir(home=None):
 
 def ensure_hybrid_dir(home=None):
     d = hybrid_dir(home)
-    d.mkdir(parents=True, exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_chmod(d, 0o700)
     return d
 
 
@@ -74,18 +84,19 @@ def resolve_gaze_meta(home=None):
 def migrate_legacy(home=None, overwrite=False):
     """Скопировать legacy-профиль в гибрид (legacy остаётся). -> {имя: путь назначения}."""
     done = {}
-    leg = legacy_eyeconnect_dir(home)
     dst_dir = ensure_hybrid_dir(home)
-    for name in (GAZE_NPZ, GAZE_META):
-        src = leg / name
+    jobs = [(legacy_eyeconnect_dir(home) / n) for n in (GAZE_NPZ, GAZE_META)]
+    jobs.append(legacy_magnet_dir(home) / MAGNET_JSON)
+    for src in jobs:
         if not src.exists():
             continue
-        dst = dst_dir / name
+        dst = dst_dir / src.name
         if dst.exists() and not overwrite:
             continue
         try:
             shutil.copy2(src, dst)
-            done[name] = str(dst)
+            _private_chmod(dst, 0o600)
+            done[src.name] = str(dst)
         except Exception:
             pass
     return done

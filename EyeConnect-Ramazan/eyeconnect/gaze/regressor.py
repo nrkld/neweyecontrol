@@ -1,15 +1,17 @@
-"""Полиномиальная Ridge-регрессия 2-й степени, 126 точек, веса углов 1.5x.
+"""Полиномиальная Ridge-регрессия 2-й степени, 25 точек, веса краёв 1.5x.
 
 Рисерч: Ridge -20% MSE vs обычный poly (моб. трекер); плотная сетка точнее на краях;
 homography хуже всех;
 RANSAC нужен при морганиях; WebGazer: ridge + weightedRidge (новые клики весом выше).
 Здесь: RidgeCV по ALPHAS + 1 итерация RANSAC (сброс худшей точки) + LOO-валидация.
 """
-import numpy as np
 from pathlib import Path
+
+import numpy as np
 from sklearn.preprocessing import PolynomialFeatures
+
 try:
-    from sklearn.linear_model import RidgeCV, Ridge
+    from sklearn.linear_model import Ridge, RidgeCV
 except Exception:  # старый sklearn
     from sklearn.linear_model import Ridge
     RidgeCV = None
@@ -46,9 +48,11 @@ class GazeRegressor:
             raise ValueError(f"N feats ({X.shape[0]}) != N screens ({Y.shape[0]})")
         if X.shape[0] < 4:
             raise ValueError(f"Нужно минимум 4 точки калибровки, получено {X.shape[0]}")
-        # вес 1.5x точкам у краёв экрана (периферия сложнее)
-        mx, my = X[:, 0].mean(), X[:, 1].mean()
-        dist = np.abs(X[:, 0] - mx) + np.abs(X[:, 1] - my)
+        # вес 1.5x точкам у краёв экрана (периферия сложнее).
+        # Взвешиваем по ЭКРАННЫМ координатам: именно там важна точность;
+        # вес по фичам врал бы при сжатой фиче-сетке.
+        mx, my = Y[:, 0].mean(), Y[:, 1].mean()
+        dist = np.abs(Y[:, 0] - mx) + np.abs(Y[:, 1] - my)
         thr = np.quantile(dist, 0.6)
         w = np.where(dist >= thr, edge_weight, 1.0).astype(float)
         if sample_weight is not None:
@@ -67,21 +71,36 @@ class GazeRegressor:
         self.trained = True
         return self
 
-    def fit_robust(self, feats_xy, screens_xy, **kw):
-        """Fit + 1 итерация RANSAC: сбросить худшую точку если residual > 2.5*median. Возвращает (self, info)."""
+    def fit_robust(self, feats_xy, screens_xy, max_drop=3, **kw):
+        """Fit + RANSAC: сбрасывать худшую точку пока residual > 2.5*median.
+
+        Максимум max_drop точек (3 = 12% при N=25: 2-3 моргания переживаем).
+        Возвращает (self, info), info["dropped"] — список индексов исходного
+        массива (пустой, если выбросов нет)."""
         self.fit(feats_xy, screens_xy, **kw)
         X = np.asarray(feats_xy, dtype=float)
         Y = np.asarray(screens_xy, dtype=float)
-        preds = np.array([self.predict(f) for f in X])
-        res = np.linalg.norm(preds - Y, axis=1)
-        med = float(np.median(res)) + 1e-9
-        worst = int(np.argmax(res))
-        info = {"residuals": res, "dropped": None, "median_res": med}
-        if C.CALIB_RANSAC and len(X) >= 5 and res[worst] > 2.5 * med:
-            mask = np.ones(len(X), dtype=bool)
-            mask[worst] = False
-            info["dropped"] = worst
-            self.fit(X[mask], Y[mask], **kw)
+        alive = np.ones(len(X), dtype=bool)
+        dropped = []
+        info = {"residuals": None, "dropped": dropped, "median_res": None}
+        for _ in range(max(0, int(max_drop)) + 1):
+            preds = np.array([self.predict(f) for f in X[alive]])
+            res = np.linalg.norm(preds - Y[alive], axis=1)
+            med = float(np.median(res)) + 1e-9
+            info["residuals"] = res
+            info["median_res"] = med
+            if not (C.CALIB_RANSAC and alive.sum() >= 5):
+                break
+            worst_local = int(np.argmax(res))
+            if not res[worst_local] > 2.5 * med:
+                break
+            if len(dropped) >= max(0, int(max_drop)):
+                break
+            worst_global = int(np.flatnonzero(alive)[worst_local])
+            alive[worst_global] = False
+            dropped.append(worst_global)
+            self.fit(X[alive], Y[alive], **kw)
+        if dropped:
             preds2 = np.array([self.predict(f) for f in X])
             info["residuals_refit"] = np.linalg.norm(preds2 - Y, axis=1)
         return self, info
@@ -93,8 +112,7 @@ class GazeRegressor:
         return np.linalg.norm(preds - Y, axis=1)
 
     def loo_error(self, feats_xy, screens_xy, **kw):
-        """Leave-one-out: честная оценка без повторного прогона. N=9 — быстро."""
-        from copy import deepcopy
+        """Leave-one-out: честная оценка без повторного прогона. N=25 — доли секунды."""
         X = np.asarray(feats_xy, dtype=float)
         Y = np.asarray(screens_xy, dtype=float)
         errs = []
@@ -161,17 +179,36 @@ class GazeRegressor:
             except Exception:
                 pass
             if "alpha" in d:
-                self.alpha = float(d["alpha"])
+                alpha = float(np.asarray(d["alpha"]).reshape(-1)[0])
+                if not np.isfinite(alpha) or not 1e-6 <= alpha <= 1e6:
+                    raise ValueError(f"подозрительная alpha={alpha}")
+                self.alpha = alpha
+            coef_x = np.asarray(d["coef_x"], dtype=float)
+            coef_y = np.asarray(d["coef_y"], dtype=float)
+            b_x = float(np.asarray(d["b_x"]).reshape(-1)[0])
+            b_y = float(np.asarray(d["b_y"]).reshape(-1)[0])
+            if coef_x.ndim != 1 or coef_y.ndim != 1:
+                raise ValueError("coef должны быть 1-D")
+            if coef_x.shape != coef_y.shape:
+                raise ValueError("coef_x/coef_y разной длины")
+            if not 1 <= coef_x.shape[0] <= 100:
+                raise ValueError(f"подозрительная длина coef={coef_x.shape}")
+            if not (np.all(np.isfinite(coef_x)) and np.all(np.isfinite(coef_y))
+                    and np.isfinite(b_x) and np.isfinite(b_y)):
+                raise ValueError("coef/intercept содержат inf/nan")
             # после load всегда обычный Ridge (веса уже запечены)
             self.mx = Ridge(alpha=self.alpha)
             self.my = Ridge(alpha=self.alpha)
-            self.mx.coef_ = d["coef_x"]
-            self.mx.intercept_ = d["b_x"]
-            self.my.coef_ = d["coef_y"]
-            self.my.intercept_ = d["b_y"]
+            self.mx.coef_ = coef_x
+            self.mx.intercept_ = b_x
+            self.my.coef_ = coef_y
+            self.my.intercept_ = b_y
             for m in (self.mx, self.my):
                 m.n_features_in_ = self.poly.n_output_features_
-            self.calib_eye_w = float(d["calib_eye_w"]) if "calib_eye_w" in d else 0.0
+            eye_w = float(np.asarray(d["calib_eye_w"]).reshape(-1)[0]) if "calib_eye_w" in d else 0.0
+            if not np.isfinite(eye_w) or not 0.0 <= eye_w <= 1000.0:
+                raise ValueError(f"подозрительная calib_eye_w={eye_w}")
+            self.calib_eye_w = eye_w
         except Exception as e:
             raise RuntimeError(f"Профиль битый ({path}): {e}. Перекалибруйте") from e
         self.trained = True
@@ -190,6 +227,8 @@ class RBFMapper:
     kind = "rbf"
     SIGMA_GRID = (0.5, 1.0, 2.0, 4.0)
     NUGGET = 1e-6
+    SIGMA_FLOOR = 1e-3
+    KERNEL_FLOOR = 1e-6
 
     def __init__(self, sigma="auto"):
         self.sigma_opt = sigma
@@ -217,7 +256,10 @@ class RBFMapper:
         # медиана дистанции до ближайшего соседа (масштаб сетки)
         d = np.linalg.norm(X[:, None, :] - X[None, :, :], axis=-1)
         np.fill_diagonal(d, np.inf)
-        return max(float(np.median(np.min(d, axis=1))), 1e-9)
+        med = float(np.median(np.min(d, axis=1)))
+        if not np.isfinite(med):
+            return RBFMapper.SIGMA_FLOOR
+        return max(med, RBFMapper.SIGMA_FLOOR)
 
     def fit(self, feats_xy, screens_xy):
         X = np.asarray(feats_xy, dtype=float)
@@ -236,8 +278,9 @@ class RBFMapper:
                 if err == err and err < best_err:  # err==err отсекает nan
                     best, best_err = base * f, err
             self.sigma = best if best else base * 2.0
+            self.sigma = max(float(self.sigma), self.SIGMA_FLOOR)
         else:
-            self.sigma = max(float(self.sigma_opt), 1e-9)
+            self.sigma = max(float(self.sigma_opt), self.SIGMA_FLOOR)
         self.weights = self._solve(X, Y, self.sigma)
         self.trained = True
         return self
@@ -263,8 +306,15 @@ class RBFMapper:
     def predict(self, feat_xy):
         if not self.trained:
             raise RuntimeError("RBFMapper не обучен: сначала fit() или load()")
-        k = self._kernel(np.asarray(feat_xy, dtype=float).reshape(1, -1),
-                         self.centers, self.sigma)
+        q = np.asarray(feat_xy, dtype=float).reshape(1, -1)
+        if not bool(np.all(np.isfinite(q))):
+            m = np.mean(self.targets, axis=0)
+            return float(m[0]), float(m[1])
+        k = self._kernel(q, self.centers, self.sigma)
+        if float(np.max(k)) < self.KERNEL_FLOOR:
+            j = int(np.argmin(np.sum((self.centers - q) ** 2, axis=1)))
+            t = self.targets[j]
+            return float(t[0]), float(t[1])
         p = (k @ self.weights)[0]
         return float(p[0]), float(p[1])
 
@@ -294,15 +344,34 @@ class RBFMapper:
         if not path.exists():
             raise FileNotFoundError(f"Профиль не найден: {path}. Запустите --mode calibrate")
         try:
-            d = np.load(path, allow_pickle=True)
-            self.centers = np.asarray(d["centers"], dtype=float)
-            self.targets = np.asarray(d["targets"], dtype=float)
-            self.sigma = float(d["sigma"])
+            d = np.load(path, allow_pickle=False)
+            centers = np.asarray(d["centers"], dtype=float)
+            targets = np.asarray(d["targets"], dtype=float)
+            sigma = float(np.asarray(d["sigma"]).reshape(-1)[0])
+            _validate_rbf_arrays(centers, targets, sigma)
+            self.centers = centers
+            self.targets = targets
+            self.sigma = max(sigma, self.SIGMA_FLOOR)
             self.weights = self._solve(self.centers, self.targets, self.sigma)
         except Exception as e:
             raise RuntimeError(f"Профиль битый ({path}): {e}. Перекалибруйте") from e
         self.trained = True
         return self
+
+
+def _validate_rbf_arrays(centers, targets, sigma):
+    if centers.ndim != 2 or centers.shape[1] != 2:
+        raise ValueError(f"centers должны быть (N,2), получено {centers.shape}")
+    if targets.ndim != 2 or targets.shape[1] != 2:
+        raise ValueError(f"targets должны быть (N,2), получено {targets.shape}")
+    if centers.shape[0] != targets.shape[0]:
+        raise ValueError("N centers != N targets")
+    if not 3 <= centers.shape[0] <= 10000:
+        raise ValueError(f"подозрительное N={centers.shape[0]}")
+    if not (np.all(np.isfinite(centers)) and np.all(np.isfinite(targets))):
+        raise ValueError("centers/targets содержат inf/nan")
+    if not np.isfinite(sigma) or not 1e-6 <= sigma <= 1e6:
+        raise ValueError(f"подозрительная sigma={sigma}")
 
 
 def load_mapper(path: Path):
@@ -311,10 +380,12 @@ def load_mapper(path: Path):
     if not path.exists():
         raise FileNotFoundError(f"Профиль не найден: {path}. Запустите --mode calibrate")
     try:
-        d = np.load(path, allow_pickle=True)
-        kind = str(d["kind"]) if "kind" in d else "poly"
+        d = np.load(path, allow_pickle=False)
+        kind = str(np.asarray(d["kind"]).reshape(-1)[0]) if "kind" in d else "poly"
     except Exception:
         kind = "poly"
+    if kind not in ("poly", "rbf"):
+        raise RuntimeError(f"Профиль битый ({path}): неизвестный kind={kind!r}. Перекалибруйте")
     m = RBFMapper() if kind == "rbf" else GazeRegressor()
     return m.load(path)
 

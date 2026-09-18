@@ -5,7 +5,7 @@ Low-cost AI-система управления компьютером взгл�
 
 Репозиторий-зонт над тремя модулями:
 
-- **`EyeConnect-Ramazan/`** — gaze-трекер + gaze-курсор. Веб-камера → FaceMesh/iris → калибровка 126 точек → курсор взглядом.
+- **`EyeConnect-Ramazan/`** — gaze-трекер + gaze-курсор. Веб-камера → FaceMesh/iris → калибровка 25 точек → курсор взглядом.
 - **`magnetcursor/`** — магнитный курсор для Windows. Курсор прилипает к кликабельному (кнопки, ссылки, меню) через UI Automation, с гистерезисом и детектом вырывания.
 - **`hybrid/`** — общий слой: провайдер координат (мышь/взгляд) → магнит-снап → один `set_pos`, клики в снапнутой точке. Только stdlib + ctypes, без камеры/UIA в импортах.
 
@@ -103,7 +103,7 @@ python -m eyeconnect.webcam_check --frames 150
 | Режим | Что делает |
 |---|---|
 | `preview` | проверка камеры и ирисов, Q — выход |
-| `calibrate` | калибровка 126 точек serpentine (~4 мин, settle 0.8с) |
+| `calibrate` | калибровка 25 точек 5x5 serpentine (~45с + wink, settle 0.8с) |
 | `cursor [--click]` | полноэкранный курсор + опциональный dwell-клик и системный курсор Windows (`--no-syscursor` — без системного) |
 | `webcam_check` | диагностика `det N/M + fps`, сейв в `~/.eyeconnect/webcam_check.jpg` |
 
@@ -159,14 +159,16 @@ python -m hybrid --source gaze --no-magnet
 
 ---
 
-## Калибровка (126 точек, RidgeCV, settle)
+## Калибровка (25 точек, RidgeCV, settle)
 
 Полный разбор: `EyeConnect-Ramazan/eyeconnect/CALIBRATION.md`. Кратко:
 
 - Ориентиры точности: 2D-mapping ≤2°, appearance-based без калибровки 3–3.7° (ETH-XGaze 3.7°, MPIIGaze 3.4°), webcam-калиброванная ~1–1.4° (GazeFollower 1.05°, Kaduk 2024 1.4°/1.1°).
-- 126 равноудалённых точек serpentine (~4 мин): serpentine/rectangular лучше circular/random (длинные саккады вредят).
-- Что починили относительно первой версии: `Ridge(alpha=1.0)` → `RidgeCV(0.1,1,10)` + `fit_robust` (сброс худшей точки при residual>2.5·median + refit); `mean(buf)` → robust-mean (медиана+MAD); row-major → serpentine; добавлен settle 0.8с + резка саккад (`is_saccade thr=0.25`); валидация train-fit → + LOO (честная оценка) с вердиктом OK/СРЕДНЕ/ПЛОХО; сырые сэмплы сохраняются в `gaze_samples_*.npz`.
+- 25 равноудалённых точек 5x5 serpentine (~45с): serpentine/rectangular лучше circular/random (длинные саккады вредят).
+- Что починили относительно первой версии: `Ridge(alpha=1.0)` → `RidgeCV(0.1,1,10)` + `fit_robust` (сброс до 3 худших точек при residual>2.5·median + refit); `mean(buf)` → robust-mean (медиана+MAD); row-major → serpentine; добавлен settle 0.8с + резка саккад (`is_saccade thr=0.25`); валидация train-fit → + LOO (честная оценка) с вердиктом OK/СРЕДНЕ/ПЛОХО; сырые сэмплы сохраняются в `gaze_samples_*.npz` (chmod 0600, ротация — последние 5); единый выбор маппера poly/RBF через `select_mapper` и в гибриде, и в eyeconnect.
 - Конфиг: `CALIB_SETTLE_S=0.8`, `RIDGE_ALPHAS=(0.1,1,10)`, `CALIB_RANSAC=True`, `VALID_MAX_DEG=2.0`, `HEAD_SHIFT_THR=0.15`.
+- Совместимость и гейты: `feat_v` в `gaze_meta.json` (v2 — вертикаль по высоте глаза; старые профили ведут на перекалибровку), `eye_w` для детектора сдвига головы (варнинг при >15%, для unigaze/l2cs берётся из ear-трекера); пороги саккад под трекер (`saccade_thr_for`: facemesh 0.25, l2cs/unigaze 0.20); conf facemesh масштабируется размером лица; подмигивание не тянет закрытый глаз в среднее.
+- Надёжность запуска и магнита: heartbeat прогрева трекера (каждые 15с) + прогресс warmup инференса (каждые 5с); сброс кэша целей один раз на смену фокуса; бюджет обхода UIA-дерева (1.5с браузер / 0.75с обычное окно); мемоизация z-проверки за цикл сбора.
 - Roadmap калибровки: drift-коррекция (4 угла+центр), weightedRidge по dwell-кликам, blink→click через EAR → PCA контура + анизотропная нормализация → smooth-pursuit → GP/fine-tune (RPi5+).
 
 ---

@@ -140,6 +140,17 @@ def _is_browser(root):
         return False
 
 
+def _fg_root_control(fg_root, fg):
+    try:
+        if fg_root:
+            c = auto.ControlFromHandle(fg_root)
+            if c is not None:
+                return c
+    except Exception:
+        pass
+    return fg
+
+
 # Типы, которые кликабельны не всегда: берём только если есть «действующий»
 # паттерн — Invoke / Toggle / ExpandCollapse / SelectionItem / ссылка MSAA.
 # (картинки-ссылки, карточки видео, чекбоксы-кастом, пункты списков —
@@ -187,9 +198,11 @@ def foreground_hwnd():
     return _fg_hwnd()
 
 
-def _walk(root, out, depth, desktop=False, strict=False):
+def _walk(root, out, depth, desktop=False, strict=False, deadline=None):
     try:
         for el, _depth in auto.WalkControl(root, maxDepth=depth):
+            if deadline is not None and time.time() >= deadline:
+                break  # бюджет вышел: лучше частичный свежий кэш, чем stall
             try:
                 ctype = el.ControlType
                 if not _accept(ctype, lambda el=el: _has_invoke(el),
@@ -225,14 +238,36 @@ def collect_once(strict=None):
     fg_root = _root_of(fg_hwnd) if fg_hwnd else 0
     desk_hwnd = _desktop_hwnd()
     out = []
+    desk = []
     is_browser = False
+    _vis_cache = {}
+
+    def _vis_cached(x, y):
+        # Мемоизация z-проверки на один сбор: те же входы -> те же выходы,
+        # WindowFromPoint вызываем один раз на точку (их сотни).
+        key = (int(x), int(y))
+        if key not in _vis_cache:
+            _vis_cache[key] = _visible_root(x, y)
+        return _vis_cache[key]
     try:
         fg = auto.GetForegroundControl()
-        is_browser = _is_browser(fg)
+        is_browser = _is_browser(_fg_root_control(fg_root, fg))
         raw = []
-        _walk(fg, raw, BROWSER_DEPTH if is_browser else MAX_DEPTH, strict=strict)
+        # Бюджет на обход: дерево тяжёлой страницы — тысячи узлов и секунды;
+        # лучше частичный свежий кэш, чем идеальный, но протухший.
+        _budget = 1.5 if is_browser else 0.75
+        _walk(fg, raw, BROWSER_DEPTH if is_browser else MAX_DEPTH, strict=strict,
+              deadline=time.time() + _budget)
+        try:
+            fg_now = _fg_hwnd()
+        except Exception:
+            fg_now = fg_hwnd
+        if fg_now != fg_hwnd:
+            fg_hwnd = fg_now or fg_hwnd
+            raw = []
+            is_browser = False
         if fg_root:
-            out.extend(t for t in raw if _visible_root(t.cx, t.cy) == fg_root)
+            out.extend(t for t in raw if _vis_cached(t.cx, t.cy) == fg_root)
         else:
             out.extend(raw)
     except Exception:
@@ -240,17 +275,21 @@ def collect_once(strict=None):
     # ярлыки рабочего стола — только те, что реально видны поверх
     # (не перекрыты активным окном)
     try:
-        desk = []
+        desk_hwnds = {desk_hwnd} if desk_hwnd else set()
         root = auto.GetRootControl()
         for child in root.GetChildren():
             try:
                 if child.ClassName in ("Progman", "WorkerW"):
+                    try:
+                        desk_hwnds.add(int(child.NativeWindowHandle or 0))
+                    except Exception:
+                        pass
                     _walk(child, desk, MAX_DEPTH, desktop=True, strict=strict)
-                    break
             except Exception:
                 continue
-        if desk_hwnd:
-            out.extend(t for t in desk if _visible_root(t.cx, t.cy) == desk_hwnd)
+        desk_hwnds.discard(0)
+        if desk_hwnds:
+            out.extend(t for t in desk if _vis_cached(t.cx, t.cy) in desk_hwnds)
         else:
             out.extend(desk)
     except Exception:
@@ -263,6 +302,8 @@ class TargetCache:
     """Фоновое обновление списка целей. Потокобезопасно для чтения."""
 
     def __init__(self, interval=0.5, strict=None):
+        if not interval > 0:
+            raise ValueError(f"interval должен быть > 0, получен {interval!r}")
         self.interval = interval
         self.strict = _default_strict() if strict is None else bool(strict)
         self._targets = []
@@ -270,6 +311,7 @@ class TargetCache:
         self._stop = threading.Event()
         self._wake = threading.Event()  # досрочное обновление (смена фокуса)
         self._thread = None
+        self.supported = bool(_HAS_UIA)
         self.last_ms = 0.0
         self.last_count = 0
         self.last_is_browser = False
@@ -278,12 +320,20 @@ class TargetCache:
 
     def start(self):
         if self._thread is None and _HAS_UIA:
+            self._stop.clear()
+            self._wake.clear()
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
 
-    def stop(self):
+    def stop(self, timeout=2.0):
         self._stop.set()
         self._wake.set()
+        th, self._thread = self._thread, None
+        if th is not None and th.is_alive():
+            try:
+                th.join(timeout=timeout)
+            except Exception:
+                pass
 
     def request_refresh(self):
         self._wake.set()

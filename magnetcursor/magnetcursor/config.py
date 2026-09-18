@@ -15,4 +15,12 @@ MAGNET_FLICK_PX = 45.0
 MAGNET_COOLDOWN = 0.6
 
 PROFILE_DIR = Path.home() / ".magnetcursor"
-PROFILE_DIR.mkdir(exist_ok=True)
+
+
+def ensure_profile_dir():
+    """Создать профиль лениво (не на импорте: при ro-HOME импорт не должен падать)."""
+    try:
+        PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return PROFILE_DIR

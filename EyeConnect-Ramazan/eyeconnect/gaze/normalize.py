@@ -16,6 +16,29 @@ import numpy as np
 
 IRIS_REAL_MM = 11.7  # средний диаметр ириса, Chelak & Yuan
 
+# Версия нормализации фич. v1: ny=(iris_y-outer_y)/w (вертикаль делилась на
+# ШИРИНУ глаза — шумно). v2: ny=(iris_y-top_y)/h (делим на ВЫСОТУ глаза —
+# естественный вертикальный масштаб, точнее в разы). Смена версии ломает
+# совместимость со старыми gaze.npz: профили v1 требуют перекалибровки
+# (feat_v пишется в gaze_meta.json и проверяется при загрузке).
+FEATURE_VERSION = 2
+
+# Порог резки саккад/морганий по трекерам (норма прыжка фичи за кадр).
+# Шкалы разные: facemesh отдаёт nx,ny (~1.0 на весь экран), l2cs/unigaze —
+# углы в радианах (~1.0 рад на весь экран тоже, но типичные шаги меньше).
+# Значения = «огромный прыжок за кадр»: плавное слежение и микросаккады
+# проходят, моргание/потеря режутся. Дефолт 0.25 = старое поведение.
+SACCADE_THR = {"facemesh": 0.25, "l2cs": 0.20, "unigaze": 0.20}
+DEFAULT_SACCADE_THR = 0.25
+
+
+def saccade_thr_for(tracker_name) -> float:
+    """Порог is_saccade под трекер. Неизвестный трекер -> старое 0.25."""
+    try:
+        return float(SACCADE_THR.get(str(tracker_name), DEFAULT_SACCADE_THR))
+    except Exception:
+        return float(DEFAULT_SACCADE_THR)
+
 
 def norm_eye(iris_xy, outer_xy, inner_xy, top_xy=None, bottom_xy=None):
     """Нормализация одного глаза -> (nx, ny) в [0..1]."""
@@ -29,8 +52,13 @@ def norm_eye(iris_xy, outer_xy, inner_xy, top_xy=None, bottom_xy=None):
     return float(np.clip(nx, -0.5, 1.5)), float(np.clip(ny, -0.5, 1.5))
 
 
-def fuse_eyes(left_n, right_n):
-    return ((left_n[0] + right_n[0]) / 2.0, (left_n[1] + right_n[1]) / 2.0)
+def fuse_eyes(left_n, right_n, lw=1.0, rw=1.0):
+    lw, rw = max(float(lw), 0.0), max(float(rw), 0.0)
+    s = lw + rw
+    if s <= 0.0:
+        lw, rw, s = 1.0, 1.0, 2.0
+    return ((left_n[0] * lw + right_n[0] * rw) / s,
+            (left_n[1] * lw + right_n[1] * rw) / s)
 
 
 def estimate_distance_mm(iris_px, focal_px=650.0):
@@ -39,10 +67,16 @@ def estimate_distance_mm(iris_px, focal_px=650.0):
     return float(focal_px * IRIS_REAL_MM / iris_px)
 
 
-def features_from_eyes(l_iris, l_outer, l_inner, r_iris, r_outer, r_inner):
-    ln = norm_eye(l_iris, l_outer, l_inner)
-    rn = norm_eye(r_iris, r_outer, r_inner)
-    fx, fy = fuse_eyes(ln, rn)
+def features_from_eyes(l_iris, l_outer, l_inner, r_iris, r_outer, r_inner,
+                        l_w=None, r_w=None,
+                        l_top=None, l_bot=None, r_top=None, r_bot=None):
+    """Фича взгляда из двух глаз. Вертикаль — по высоте глаза (v2): нужны
+    l_top/l_bot/r_top/r_bot; без них — старый путь по ширине (v1, только
+    для совместимости/тестов, для профиля так калибровать нельзя)."""
+    ln = norm_eye(l_iris, l_outer, l_inner, l_top, l_bot)
+    rn = norm_eye(r_iris, r_outer, r_inner, r_top, r_bot)
+    fx, fy = fuse_eyes(ln, rn, 1.0 if l_w is None else l_w,
+                        1.0 if r_w is None else r_w)
     return np.array([fx, fy], dtype=np.float64)
 
 

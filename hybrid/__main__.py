@@ -8,12 +8,19 @@
 Запуск из корня Ramazan/ (чтобы `import hybrid` находился).
 """
 import argparse
+import sys
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 from . import __version__
-from .config import get_preset
-from . import win_cursor as wc
 from . import profiles as prof
-from .snap_core import Target, MagnetSnap
+from . import win_cursor as wc
+from .config import get_preset
+from .snap_core import MagnetSnap, Target
 
 
 def cmd_check():
@@ -63,8 +70,8 @@ def cmd_probe():
     s = MouseProvider().poll()
     print(f"mouse: ({s.x:.0f},{s.y:.0f}) valid={s.valid}")
     try:
-        from pathlib import Path
         import sys
+        from pathlib import Path
         root = Path(__file__).resolve().parents[1]
         cand = root / "EyeConnect-Ramazan"
         if str(cand) not in sys.path:
@@ -102,13 +109,13 @@ def main(argv=None):
     ap.add_argument("--no-wink-click", action="store_true", help="без кликов подмигиванием")
     ap.add_argument("--seconds", type=float, default=None, help="остановиться через N сек")
     ap.add_argument("--tracker", choices=["unigaze", "l2cs", "facemesh"], default="unigaze")
-    ap.add_argument("--camera", type=int, default=0)
+    ap.add_argument("--camera", type=int, default=1, help="индекс камеры (1 — внешняя)")
     ap.add_argument("--recalib", action="store_true",
-                    help="принудительная калибровка (126 точек, ~4 мин)")
+                    help="принудительная калибровка (25 точек на краю, ~40с)")
     ap.add_argument("--no-calib", action="store_true",
                     help="не калибровать даже без профиля (упадёт с подсказкой)")
     ap.add_argument("--fps", type=float, default=120.0, help="частота цикла, Гц")
-    ap.add_argument("--no-dwell", action="store_true", help="без dwell-кликов")
+    ap.add_argument("--dwell", action="store_true", help="включить dwell-клики (по умолчанию выкл)")
     ap.add_argument("--dwell-s", type=float, default=1.2, help="фиксация для dwell-клика, сек")
     ap.add_argument("--strict", dest="strict", action="store_true",
                     help="магнит только по кнопкам/ссылкам/меню")
@@ -126,17 +133,13 @@ def main(argv=None):
 
 
 def cmd_run(args):
-    """Живой гибридный цикл: provider -> snap -> системный курсор. F12 — выход."""
+    """Живой гибридный цикл: калибровка -> provider -> snap -> системный курсор. F12 — выход."""
     from . import engine
-    recal = args.recalib
-    if not recal and not args.no_calib and args.source != "mouse":
-        reason = engine.needs_calibration(args.tracker)
-        if reason == "нет профиля":
-            print("Профиля нет — запускаю калибровку.")
-            recal = True
-        elif reason is not None:
-            print(f"ВНИМАНИЕ: {reason} — продолжаю на старом "
-                  "(--recalib для перекалибровки).")
+    if args.source != "mouse" and not args.no_calib:
+        print("Калибровка — обязательная часть запуска (fullscreen, 25 точек)...")
+        recal = True
+    else:
+        recal = args.recalib
     provider, close = engine.build_provider(args.source, tracker=args.tracker,
                                              camera=args.camera,
                                              no_wink=args.no_wink_click,
@@ -146,7 +149,7 @@ def cmd_run(args):
                         magnet=not args.no_magnet,
                         wink_click=not args.no_wink_click,
                         strict=args.strict,
-                        dwell_click=not args.no_dwell,
+                        dwell_click=args.dwell,
                         dwell_s=args.dwell_s,
                         interval=1.0 / max(1.0, args.fps),
                         max_seconds=args.seconds)

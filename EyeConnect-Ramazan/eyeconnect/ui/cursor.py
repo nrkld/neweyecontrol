@@ -6,13 +6,13 @@
 import ctypes
 import json
 import time
+
 import cv2
 import numpy as np
 
 from .. import config as C
-from ..gaze.regressor import GazeRegressor, load_mapper
-from ..gaze.normalize import is_saccade
-from .calibration import grid_points
+from ..gaze.normalize import FEATURE_VERSION, is_saccade
+from ..gaze.regressor import load_mapper, select_mapper
 
 
 # Фаза 1 (hybrid cursor-core): канон курсора — hybrid/win_cursor.py.
@@ -25,8 +25,8 @@ def _load_hybrid_cursor():
     except ImportError:
         pass
     try:
-        from pathlib import Path as _Path
         import sys as _sys
+        from pathlib import Path as _Path
         for _p in _Path(__file__).resolve().parents:
             if (_p / "hybrid" / "__init__.py").exists():
                 if str(_p) not in _sys.path:
@@ -80,108 +80,118 @@ def meta_path():
     return C.PROFILE_DIR / "gaze_meta.json"
 
 
-def save_profile(reg, W, H, tracker="facemesh"):
-    """Единая точка сохранения профиля + meta (экран + трекер + маппер). Фиксит конфликт 1280x720 vs fullscreen."""
+def meta_eye_w() -> float:
+    """Ширина глаза из профиля (0.0 если нет) — для детектора сдвига головы."""
+    try:
+        meta = json.loads(meta_path().read_text(encoding="utf-8"))
+        return float(meta.get("eye_w", 0.0) or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _private_chmod(path):
+    """Приватные права на профиль (POSIX; на Windows best-effort, не падаем)."""
+    try:
+        import os
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def save_profile(reg, W, H, tracker="facemesh", wink_swap=False, calib_eye_w=0.0):
+    """Единая точка сохранения профиля + meta (экран + трекер + маппер + wink_swap +
+    версия нормализации feat_v + ширина глаза eye_w для детектора сдвига головы)."""
     C.PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    reg.save(C.PROFILE_DIR / "gaze.npz")
-    meta_path().write_text(json.dumps({"screen_w": int(W), "screen_h": int(H),
-                                        "tracker": tracker,
-                                        "mapper": getattr(reg, "kind", "poly")}), encoding="utf-8")
+    npz = C.PROFILE_DIR / "gaze.npz"
+    reg.save(npz)
+    _private_chmod(npz)
+    meta = json.dumps({"screen_w": int(W), "screen_h": int(H), "tracker": tracker, "mapper": getattr(reg, "kind", "poly"), "wink_swap": bool(wink_swap), "feat_v": int(FEATURE_VERSION), "eye_w": float(calib_eye_w or 0.0)})
+    meta_path().write_text(meta, encoding="utf-8")
+    _private_chmod(meta_path())
+    try:
+        import sys as _S
+        from pathlib import Path as _P
+        for _p in _P(__file__).resolve().parents:
+            if (_p / "hybrid" / "profiles.py").exists():
+                if str(_p) not in _S.path:
+                    _S.path.insert(0, str(_p))
+                break
+        from hybrid import profiles as _hp
+        _hp.ensure_hybrid_dir()
+        (_hp.gaze_meta_path()).write_text(meta, encoding="utf-8")
+        import os
+        import shutil
+        src = C.PROFILE_DIR / "gaze.npz"
+        dst = _hp.gaze_npz_path()
+        if src.exists():
+            shutil.copy2(src, dst)
+            try: os.chmod(dst, 0o600)
+            except Exception: pass
+            try: os.chmod(_hp.gaze_meta_path(), 0o600)
+            except Exception: pass
+    except Exception:
+        pass
 
 
 def fullscreen_calibrate(cam, tracker, filt, tracker_name="facemesh", avg_s=None,
-                         grid=None, dwell_s=None, wait=True, margin=None):
-    """Калибровка serpentine на весь экран (126 равноудалённых точек). Возвращает (reg, W, H)."""
-    from ..gaze.normalize import robust_mean, is_saccade
-    from .calibration import grid_points, wait_for_start
+                         grid=None, dwell_s=None, wait=True, margin=None, wink_calibrate=True,
+                         saccade_thr=0.25):
+    """Калибровка serpentine на весь экран + wink LEFT->LKM / RIGHT->PKM в конце (авто-swap)."""
+    from .calibration import grid_points, run_calibration
     W, H = screen_size()
-    nspec = ("auto", C.CALIB_POINTS)
     mgn = float(margin) if margin is not None else C.CALIB_MARGIN
-    pts = grid_points(W, H, n=nspec, margin=mgn, serpentine=True)
-    dwell = float(dwell_s) if dwell_s else C.CALIBDWELL_S
-    avg_window = float(avg_s) if avg_s else float(C.CALIB_AVG_S)
-    win = "EyeConnect: smotri na krasnuyu tochku"
-    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-    cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-    if wait:
-        total = len(pts) * (dwell + 0.3)
-        try:
-            wait_for_start(win, [f"Tochek: {len(pts)}, ~{total:.0f} sek.",
-                                 "Syad 60sm, smotri na krasnuyu tochku.",
-                                 "PROBEL/klik — nachat, Esc — otmena."], w=W, h=H)
-        except KeyboardInterrupt:
-            cv2.destroyWindow(win)
-            raise RuntimeError("Kalibrovka ne nachata.")
-    feats, screens = [], []
-    try:
-        for i, (sx, sy) in enumerate(pts):
-            filt.reset()
-            t_start = time.time()
-            t_settle = t_start + C.CALIB_SETTLE_S
-            t_end = t_start + dwell
-            t_avg = t_end - avg_window
-            buf = []
-            prev = None
-            n_total, n_ok, n_cut = 0, 0, 0
-            while time.time() < t_end:
-                f = cam.read()
-                if f is None:
-                    continue
-                feat, conf, _ = tracker.process(f)
-                n_total += 1
-                now = time.time()
-                if feat is not None and conf >= C.MP_MIN_CONF:
-                    if prev is not None and is_saccade(prev, feat):
-                        n_cut += 1
-                        filt.reset()
-                        prev = None
-                        continue
-                    prev = feat
-                    n_ok += 1
-                    sm = filt.update(feat)
-                    if now >= t_avg and now >= t_settle:
-                        buf.append(np.asarray(sm, dtype=float))
-                else:
-                    filt.reset()
-                    prev = None
-                canvas = np.zeros((H, W, 3), np.uint8)
-                if now < t_settle:
-                    cv2.circle(canvas, (int(sx), int(sy)), 18, (0, 165, 255), 3)
-                else:
-                    # маленькая точка (r=12): точнее фиксация взгляда
-                    cv2.circle(canvas, (int(sx), int(sy)), 12, (0, 0, 255), -1)
-                    cv2.circle(canvas, (int(sx), int(sy)), 18, (255, 255, 255), 2)
-                remain = max(0.0, t_end - now)
-                cv2.putText(canvas, f"{i+1}/{len(pts)} smotri {remain:.1f}s det {n_ok}/{max(1,n_total)} cut {n_cut}",
-                            (60, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3)
-                cv2.imshow(win, canvas)
-                if cv2.waitKey(1) & 0xFF == 27:
-                    raise KeyboardInterrupt
-            if buf:
-                det_rate = n_ok / max(1, n_total)
-                if det_rate < 0.3:
-                    print(f"Tochka {i+1}: malo detekciy ({det_rate:.0%}) — propushena")
-                    continue
-                m, s, nin, ntot = robust_mean(buf)
-                feats.append(m)
-                screens.append((sx, sy))
-            else:
-                print(f"Tochka {i+1}: lico teryalos — propushena")
-    except KeyboardInterrupt:
-        print("Kalibrovka prervana (Esc)")
-    finally:
-        cv2.destroyWindow(win)
-    need = max(4, len(pts) // 4)
+    feats, screens, cinfo = run_calibration(cam, tracker, filt, screen_w=W, screen_h=H,
+                                            avg_s=avg_s, grid=grid, dwell_s=dwell_s,
+                                            wait=wait, margin=margin, fullscreen=True,
+                                            saccade_thr=saccade_thr)
+    n_pts = len(grid_points(W, H, n=("auto", C.CALIB_POINTS), margin=mgn, serpentine=True))
+    need = max(4, n_pts // 4)
     if len(feats) < need:
-        raise RuntimeError(f"Malo tochek ({len(feats)}/{len(pts)}, nuzhno {need}): lico teryalos. Syad blizhe (60sm) i povtori.")
-    reg = GazeRegressor().fit(np.array(feats), np.array(screens))
-    save_profile(reg, W, H, tracker_name)
-    print(f"Kalibrovka OK: {len(feats)}/{len(pts)} tochek, ekran {W}x{H}")
+        raise RuntimeError(f"Malo tochek ({len(feats)}/{n_pts}, nuzhno {need}): lico teryalos. Syad blizhe (60sm) i povtori.")
+    # Тот же выбор маппера, что в eyeconnect.main.cmd_calibrate
+    # (до этого здесь был голый poly-fit без RANSAC/RBF/LOO).
+    reg, sel = select_mapper(np.array(feats), np.array(screens))
+    print(f"Маппер: poly LOO {sel['poly_loo_px']:.1f}px vs rbf LOO {sel['rbf_loo_px']:.1f}px "
+          f"-> выбран {sel['chosen']}")
+    if sel.get("dropped"):
+        nums = ", ".join(f"№{d + 1}" for d in sel["dropped"])
+        print(f"RANSAC: выброшены как выбросы (моргания): {nums} — refit без них")
+    wink_swap = False
+    if wink_calibrate:
+        wt = None
+        try:
+            from ..gaze.wink import WinkTracker
+            from .calibration import calibrate_wink
+            wt = tracker if isinstance(tracker, WinkTracker) else None
+            if wt is None:
+                try:
+                    wt = WinkTracker(inner=tracker, wink_swap=False)
+                except Exception:
+                    wt = tracker
+            wink_swap = bool(calibrate_wink(cam, wt, W, H))
+            if isinstance(tracker, WinkTracker):
+                tracker.wink_swap = bool(wink_swap)
+        except Exception as e:
+            print(f"Wink calibration skipped ({e}) -> swap=False")
+            wink_swap = False
+        finally:
+            # Временный WinkTracker создаёт второй FaceTracker для EAR —
+            # закрыть его, но НЕ трогать inner (основной трекер).
+            if wt is not None and wt is not tracker:
+                try:
+                    ear = getattr(wt, "ear_tracker", None)
+                    if ear is not None:
+                        ear.close()
+                except Exception:
+                    pass
+    save_profile(reg, W, H, tracker_name, wink_swap=wink_swap,
+                 calib_eye_w=float(cinfo.get("eye_w", 0.0) or 0.0))
+    print(f"Kalibrovka OK: {len(feats)}/{n_pts} tochek, ekran {W}x{H} wink_swap={wink_swap}")
     return reg, W, H
 
 
 def load_or_calibrate(cam, tracker, filt, force=False, tracker_name="facemesh", avg_s=None,
-                      grid=None, dwell_s=None, wait=True, margin=None):
+                      grid=None, dwell_s=None, wait=True, margin=None, saccade_thr=0.25):
     prof = C.PROFILE_DIR / "gaze.npz"
     W, H = screen_size()
     if not force and prof.exists() and meta_path().exists():
@@ -189,12 +199,22 @@ def load_or_calibrate(cam, tracker, filt, force=False, tracker_name="facemesh", 
             meta = json.loads(meta_path().read_text(encoding="utf-8"))
             if meta.get("screen_w") == W and meta.get("screen_h") == H and \
                     meta.get("tracker", "facemesh") == tracker_name:
-                return load_mapper(prof), W, H
-            print(f"Profil ustarel ({meta} -> {W}x{H}/{tracker_name}), perekalibrovka")
+                try:
+                    feat_v = int(meta.get("feat_v", 1))
+                except Exception:
+                    feat_v = 1
+                if feat_v != FEATURE_VERSION:
+                    print(f"Profil ot staroy normalizatsii (feat_v={feat_v}, "
+                          f"nuzhna v{FEATURE_VERSION}) — perekalibrovka")
+                else:
+                    return load_mapper(prof), W, H
+            else:
+                print(f"Profil ustarel ({meta} -> {W}x{H}/{tracker_name}), perekalibrovka")
         except Exception as e:
             print(f"Profil bityy ({e}), perekalibrivka")
     return fullscreen_calibrate(cam, tracker, filt, tracker_name, avg_s,
-                                grid=grid, dwell_s=dwell_s, wait=wait, margin=margin)
+                                grid=grid, dwell_s=dwell_s, wait=wait, margin=margin,
+                                saccade_thr=saccade_thr)
 
 
 def set_sys_cursor(x, y):
@@ -232,7 +252,7 @@ def do_click(x, y, button="left"):
 
 
 def run_cursor(cam, tracker, filt, reg, W, H, syscursor=True, click=False, click_dwell_ms=1200,
-               overlay=True, jump_px=500, wink=True):
+               overlay=True, jump_px=500, wink=True, saccade_thr=0.25, calib_eye_w=0.0):
     """Курсор взглядом.
     overlay=True — старое полноэкранное чёрное окно с крестиком.
     overlay=False — курсор-мышь поверх обычных окон: двигает системный курсор,
@@ -241,7 +261,9 @@ def run_cursor(cam, tracker, filt, reg, W, H, syscursor=True, click=False, click
       пропускаем: системный курсор не дёргается.
     wink — подмигивания из dbg['wink']: left=ЛКМ, right=ПКМ (авто-dwell-клик
       для этого не нужен; click=... оставлен как опция).
-    """
+    saccade_thr — порог резки морганий под трекер (saccade_thr_for).
+    calib_eye_w — ширина глаза на калибровке (px): детектор сдвига головы
+      (0 = выключен)."""
     win = "EyeConnect vzglyad (Q/Esc - vyhod)"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     if overlay:
@@ -253,6 +275,7 @@ def run_cursor(cam, tracker, filt, reg, W, H, syscursor=True, click=False, click
     img = np.zeros((H, W, 3), np.uint8) if overlay else None  # переиспользуем буфер — не аллоцируем каждый кадр
     sm_x, sm_y = W / 2, H / 2  # сглаженный системный курсор
     has_pos = False  # первое предсказание — без jump-гейта (истории нет)
+    jump_streak = 0
     prev_ff = None  # прошлая фича для гейта морганий (фильтр битым кадром не кормим)
     wink_msg, wink_until = "", 0.0  # последний ручной клик для статус-окна
     alpha = 0.45
@@ -260,18 +283,28 @@ def run_cursor(cam, tracker, filt, reg, W, H, syscursor=True, click=False, click
     dwell_radius = 45
     anchor = None
     anchor_t0 = 0.0
+    eye_ema = None  # EMA ширины глаза — детектор сдвига головы
+    last_shift_warn = 0.0
     try:
         while True:
             f = cam.read()
             if f is None:
+                if cv2.waitKey(30) & 0xFF in (ord("q"), ord("Q"), 27):
+                    break
                 continue
             feat, conf, dbg = tracker.process(f)
             if overlay:
                 img.fill(0)
-            if feat is None or conf < C.MP_LOST_CONF:
+            try:
+                conf_v = float(conf)
+            except Exception:
+                conf_v = float("-inf")
+            if feat is None or not conf_v >= C.MP_LOST_CONF:
                 filt.reset()
                 anchor = None
                 prev_ff = None
+                has_pos = False
+                jump_streak = 0
                 if overlay:
                     cv2.putText(img, "Lico ne naydeno — syad pered kameroy",
                                 (60, H // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 165, 255), 3)
@@ -279,10 +312,10 @@ def run_cursor(cam, tracker, filt, reg, W, H, syscursor=True, click=False, click
                     cv2.putText(f, "NO FACE", (10, 30),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 165, 255), 2)
             else:
-                # гейт морганий на фичах: резкий скачок pitch/yaw (>~14°) —
-                # кадр пропускаем целиком (фильтр не травим, курсор стоит).
+                # гейт морганий на фичах: резкий скачок — кадр пропускаем
+                # целиком (фильтр не травим, курсор стоит).
                 # Опору обновляем: следующий steady-кадр сразу проходит.
-                if prev_ff is not None and is_saccade(prev_ff, feat):
+                if prev_ff is not None and is_saccade(prev_ff, feat, thr=saccade_thr):
                     prev_ff = np.asarray(feat, dtype=float)
                     if not overlay:
                         cv2.putText(f, "blink?", (10, 30),
@@ -290,23 +323,51 @@ def run_cursor(cam, tracker, filt, reg, W, H, syscursor=True, click=False, click
                         cv2.imshow(win, f)
                         if cv2.waitKey(30) & 0xFF in (ord("q"), ord("Q"), 27):
                             break
+                    else:
+                        cv2.imshow(win, img)
+                        if cv2.waitKey(30) & 0xFF in (ord("q"), ord("Q"), 27):
+                            break
                     continue
                 prev_ff = np.asarray(feat, dtype=float)
+                try:
+                    _ew = float((dbg or {}).get("eye_w", 0.0) or 0.0)
+                except Exception:
+                    _ew = 0.0
+                if _ew > 0:
+                    eye_ema = _ew if eye_ema is None else 0.95 * eye_ema + 0.05 * _ew
+                    if calib_eye_w > 0:
+                        _ratio = abs(eye_ema - calib_eye_w) / calib_eye_w
+                        if _ratio > C.HEAD_SHIFT_THR and time.time() - last_shift_warn > 30:
+                            last_shift_warn = time.time()
+                            print(f"VNIMANIE: golova smestilas (glaz {_ratio:.0%} ot kalibrovki) — "
+                                  f"syad kak na kalibrovke (60sm) ili perekalibruy.")
                 sm = filt.update(feat)
                 gx, gy = reg.predict(sm)
                 gx = float(np.clip(gx, 0, W - 1))
                 gy = float(np.clip(gy, 0, H - 1))
+                if not (np.isfinite(gx) and np.isfinite(gy)):
+                    cv2.imshow(win, img if overlay else f)
+                    if cv2.waitKey(30) & 0xFF in (ord("q"), ord("Q"), 27):
+                        break
+                    continue
                 # анти-моргание: прыжок дальше jump_px за кадр — не двигаем курсор
                 if has_pos:
                     jump = ((gx - sm_x) ** 2 + (gy - sm_y) ** 2) ** 0.5
                     if jump > jump_px:
-                        if not overlay:
-                            cv2.putText(f, "blink?", (10, 30),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
-                            cv2.imshow(win, f)
+                        jump_streak += 1
+                        if jump_streak >= 3:
+                            jump_streak = 0
+                            sm_x, sm_y = gx, gy
+                        else:
+                            if not overlay:
+                                cv2.putText(f, "blink?", (10, 30),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                            cv2.imshow(win, img if overlay else f)
                             if cv2.waitKey(30) & 0xFF in (ord("q"), ord("Q"), 27):
                                 break
-                        continue
+                            continue
+                    else:
+                        jump_streak = 0
                 has_pos = True
                 # EMA для системного курсора — убрать дрожь
                 sm_x = alpha * gx + (1 - alpha) * sm_x

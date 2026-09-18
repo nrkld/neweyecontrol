@@ -50,13 +50,20 @@ def _draw_progress(cv, x, y, frac):
 
 
 class Overlay:
+    _QMAX = 64
+
     def __init__(self):
-        self._q = queue.Queue()
+        self._q = queue.Queue(maxsize=self._QMAX)
         self._out = queue.Queue()  # действия из окна: 'toggle' / 'quit'
         self._thread = None
 
     def start(self):
-        if self._thread is None and _HAS_TK:
+        if (self._thread is None or not self._thread.is_alive()) and _HAS_TK:
+            try:
+                while True:
+                    self._q.get_nowait()
+            except queue.Empty:
+                pass
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
 
@@ -103,6 +110,11 @@ class Overlay:
 
     def stop(self):
         try:
+            try:
+                while True:
+                    self._q.get_nowait()
+            except queue.Empty:
+                pass
             self._q.put_nowait(("STOP", None))
         except Exception:
             pass
@@ -138,7 +150,19 @@ class Overlay:
         root.attributes("-transparentcolor", "magenta")
         root.configure(bg="magenta")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"{sw}x{sh}+0+0")
+        ox, oy = 0, 0
+        try:
+            # Виртуальный экран целиком (все мониторы): иначе на 2-м мониторе
+            # рамки нет, а при масштабе >100% она сдвинута. Метрики 76-79 =
+            # X/Y/W/H виртуального экрана. Не вышло — fallback как раньше.
+            u = ctypes.windll.user32
+            vx, vy = int(u.GetSystemMetrics(76)), int(u.GetSystemMetrics(77))
+            vw, vh = int(u.GetSystemMetrics(78)), int(u.GetSystemMetrics(79))
+            if vw > 0 and vh > 0:
+                sw, sh, ox, oy = vw, vh, vx, vy
+        except Exception:
+            pass
+        root.geometry(f"{sw}x{sh}+{ox}+{oy}")
         cv = tk.Canvas(root, width=sw, height=sh, bg="magenta",
                        highlightthickness=0, bd=0)
         cv.pack()
@@ -163,7 +187,7 @@ class Overlay:
         st.title("MagnetCursor")
         st.resizable(False, False)
         st.configure(bg="#1c1c1c")
-        st.geometry(f"264x214+{sw - 274}+{sh - 264}")
+        st.geometry(f"264x214+{ox + sw - 274}+{oy + sh - 264}")
         st.protocol("WM_DELETE_WINDOW", st.iconify)  # крестик = свернуть, не выход
         try:
             st.focusmodel("passive")  # сами фокус не просим
@@ -217,9 +241,14 @@ class Overlay:
 
         def tick():
             nonlocal cur, magnet_on, count, after_id, stopping
-            try:
-                while True:
+            while True:
+                try:
                     kind, val = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                except Exception:
+                    continue
+                try:
                     if kind == "STOP":
                         stopping = True
                         # очередь переиспользуется между стартами — слить хвост,
@@ -238,10 +267,15 @@ class Overlay:
                         return
                     if kind == "TARGET":
                         if val != cur:
+                            # Цели — в экранных координатах, канвас — от origin
+                            # виртуального экрана: вычитаем (ox, oy).
+                            l, t, r, b = ([int(v) for v in val]
+                                          if val is not None else (None,) * 4)
+                            if l is not None:
+                                l, t, r, b = l - ox, t - oy, r - ox, b - oy
                             cur = val
                             cv.delete("all")
                             if cur is not None:
-                                l, t, r, b = [int(v) for v in cur]
                                 cv.create_rectangle(l - 3, t - 3, r + 3, b + 3,
                                                     outline="#00ff00", width=3)
                     elif kind == "STATE":
@@ -256,11 +290,13 @@ class Overlay:
                                 cv.delete("progress")
                             else:
                                 px, py, frac = val
+                                px = px - ox if px is not None else None
+                                py = py - oy if py is not None else None
                                 _draw_progress(cv, px, py, frac)
                         except Exception:
                             pass
-            except queue.Empty:
-                pass
+                except Exception:
+                    continue
             if not stopping:
                 try:
                     after_id = root.after(33, tick)

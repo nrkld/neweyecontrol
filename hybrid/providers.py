@@ -13,12 +13,18 @@
 Только stdlib. Коллабораторы (cam/tracker/filt/reg) — duck-typed, без импорта
 eyeconnect: тесты подсовывают фейки, прод — настоящие классы.
 """
+import logging
 import math
 import threading
 import time
 from dataclasses import dataclass
 
 from . import win_cursor as _wc
+
+# Порог сдвига головы — как eyeconnect HEAD_SHIFT_THR. Дублируем числом:
+# providers — только stdlib, без numpy/eyeconnect в импортах.
+HEAD_SHIFT_THR = 0.15
+HEAD_SHIFT_WARN_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -41,11 +47,14 @@ def _feat_dist(a, b):
 
 class GazeProvider:
     def __init__(self, cam, tracker, filt, reg, width, height,
-                 lost_conf=0.3, saccade_thr=0.25, jump_px=500.0,
-                 ema_alpha=0.45, wink=True, jump_grace=5):
+                 lost_conf=0.3, saccade_thr=0.25, jump_px=700.0,
+                 ema_alpha=0.60, wink=True, jump_grace=5, jump_accept=3,
+                 calib_eye_w=0.0):
         """Дефолты = константы eyeconnect (MP_LOST_CONF, is_saccade.thr, jump_px, alpha).
         jump_grace — первых N валидных кадров после старта/возврата без jump-гейта
-        (даём EMA сойтись; иначе стартовая фиксация в углу защёлкивает гейт)."""
+        (даём EMA сойтись; иначе стартовая фиксация в углу защёлкивает гейт).
+        calib_eye_w — средняя ширина глаза на калибровке (px, из gaze_meta.json
+        eye_w): включает детектор сдвига головы; 0 = выключен."""
         self.cam = cam
         self.tracker = tracker
         self.filt = filt
@@ -58,6 +67,10 @@ class GazeProvider:
         self.ema_alpha = ema_alpha
         self.wink_enabled = wink
         self.jump_grace = jump_grace
+        self.jump_accept = jump_accept
+        self.calib_eye_w = float(calib_eye_w or 0.0)
+        self._eye_ema = None
+        self._last_shift_warn = 0.0
         self.reset()
 
     def reset(self):
@@ -70,32 +83,82 @@ class GazeProvider:
         self._has_pos = False
         self._prev = None
         self._grace_left = self.jump_grace
+        self._jump_streak = 0
+        self._eye_ema = None
+
+    def _note_eye_width(self, dbg):
+        """EMA ширины глаза + варнинг сдвига головы (троттл 30с).
+
+        Молчит без данных (трекеры без eye_w, calib_eye_w=0). Печать прямо
+        из провайдера: движок и run_cursor так получают варнинг без нового
+        plumbing через сэмплы."""
+        try:
+            ew = float((dbg or {}).get("eye_w", 0.0) or 0.0)
+        except Exception:
+            return
+        if not ew > 0:
+            return
+        self._eye_ema = ew if self._eye_ema is None else 0.95 * self._eye_ema + 0.05 * ew
+        if not self.calib_eye_w > 0:
+            return
+        ratio = abs(self._eye_ema - self.calib_eye_w) / self.calib_eye_w
+        if ratio > HEAD_SHIFT_THR:
+            try:
+                now = time.monotonic()
+            except Exception:
+                return
+            if now - self._last_shift_warn >= HEAD_SHIFT_WARN_S:
+                self._last_shift_warn = now
+                print(f"ВНИМАНИЕ: голова сместилась "
+                      f"(глаз {ratio:.0%} от калибровки) — сядь как на "
+                      f"калибровке (60см) или перекалибруй.")
 
     def poll(self):
-        f = self.cam.read()
+        try:
+            f = self.cam.read()
+        except Exception:
+            return PointerSample(self._sm_x, self._sm_y, False, None, "no-frame", "gaze")
         if f is None:
             return PointerSample(self._sm_x, self._sm_y, False, None, "no-frame", "gaze")
-        feat, conf, dbg = self.tracker.process(f)
-        if feat is None or conf < self.lost_conf:
+        try:
+            out = self.tracker.process(f)
+            feat, conf, dbg = out
+        except Exception:
+            return PointerSample(self._sm_x, self._sm_y, False, None, "no-face", "gaze")
+        try:
+            conf_v = float(conf)
+        except Exception:
+            conf_v = float("-inf")
+        if feat is None or not conf_v >= self.lost_conf:
             try:
                 self.filt.reset()
             except Exception:
                 pass
             self._prev = None
             self._grace_left = self.jump_grace  # возврат — заново сходимся
+            self._jump_streak = 0
             return PointerSample(self._sm_x, self._sm_y, False, None, "no-face", "gaze")
         # гейт морганий на фичах: резкий скачок — кадр пропускаем целиком,
         # фильтр не травим. Опору обновляем: следующий steady-кадр проходит.
         if self._prev is not None and _feat_dist(self._prev, feat) > self.saccade_thr:
             self._prev = tuple(feat)
-            self._grace_left = self.jump_grace
             return PointerSample(self._sm_x, self._sm_y, False, None, "blink", "gaze")
         try:
             self._prev = tuple(feat)
         except Exception:
             self._prev = feat
-        sm = self.filt.update(feat)
-        gx, gy = self.reg.predict(sm)
+        try:
+            sm = self.filt.update(feat)
+        except Exception:
+            return PointerSample(self._sm_x, self._sm_y, False, None, "no-face", "gaze")
+        try:
+            gx, gy = self.reg.predict(sm)
+            gx = float(gx)
+            gy = float(gy)
+        except Exception:
+            return PointerSample(self._sm_x, self._sm_y, False, None, "jump", "gaze")
+        if not (math.isfinite(gx) and math.isfinite(gy)):
+            return PointerSample(self._sm_x, self._sm_y, False, None, "jump", "gaze")
         gx = float(min(max(gx, 0), self.w - 1))
         gy = float(min(max(gy, 0), self.h - 1))
         # анти-моргание на выходе: телепорт дальше jump_px за кадр — стоим.
@@ -107,7 +170,12 @@ class GazeProvider:
         # даёт EMA сойтись, дальше гейт работает как раньше.
         if (self._has_pos and self._grace_left <= 0
                 and math.hypot(gx - self._sm_x, gy - self._sm_y) > self.jump_px):
-            return PointerSample(self._sm_x, self._sm_y, False, None, "jump", "gaze")
+            self._jump_streak += 1
+            if self._jump_streak < self.jump_accept:
+                return PointerSample(self._sm_x, self._sm_y, False, None, "jump", "gaze")
+            self._sm_x, self._sm_y = gx, gy
+        else:
+            self._jump_streak = 0
         if self._grace_left > 0:
             self._grace_left -= 1
         self._has_pos = True
@@ -115,6 +183,7 @@ class GazeProvider:
         self._sm_x = a * gx + (1 - a) * self._sm_x
         self._sm_y = a * gy + (1 - a) * self._sm_y
         wink_ev = None
+        self._note_eye_width(dbg if isinstance(dbg, dict) else {})
         if self.wink_enabled and isinstance(dbg, dict):
             w = dbg.get("wink")
             if w in ("left", "right"):
@@ -125,7 +194,7 @@ class GazeProvider:
 class MouseProvider:
     def poll(self):
         x, y = _wc.get_pos()
-        return PointerSample(float(x), float(y), True, None, "mouse", "mouse")
+        return PointerSample(float(x), float(y), bool(_wc.IS_WIN), None, "mouse", "mouse")
 
     def reset(self):
         pass
@@ -229,11 +298,13 @@ class AsyncGaze:
     poll() отдаёт последний замер + экстраполяцию (_predict), без блокировок
     инференса. Ошибка inner -> invalid-сэмпл, поток живёт дальше."""
 
-    def __init__(self, inner, time_fn=None, max_lead_s=0.12, max_lead_px=120.0):
+    def __init__(self, inner, time_fn=None, max_lead_s=0.20, max_lead_px=180.0,
+                 on_stop=None):
         self.inner = inner
         self._time = time_fn or time.time
         self.max_lead_s = max_lead_s
         self.max_lead_px = max_lead_px
+        self._on_stop = on_stop
         self._lock = threading.Lock()
         self._prev = None
         self._last = None
@@ -249,33 +320,100 @@ class AsyncGaze:
 
         Первые инференсы в свежем потоке катастрофически медленные
         (замер: 16-21с на RTX 5060 — per-thread init CUDA/cuDNN),
-        дальше быстро. warmup>0 переносит эту цену в предсказуемый старт."""
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, daemon=True)
-            self._thread.start()
+        дальше быстро. warmup>0 переносит эту цену в предсказуемый старт.
+
+        Повторный старт при живом воркере — no-op. Старт во время
+        незавершённой остановки (stop с timeout, поток ещё жив) —
+        RuntimeError, чтобы не плодить два потока на один inner."""
+        with self._lock:
+            th = self._thread
+            try:
+                alive = th is not None and th.is_alive()
+            except Exception:
+                alive = False
+                th = None
+            if alive:
+                if self._stop_ev.is_set():
+                    raise RuntimeError(
+                        "AsyncGaze останавливается: старый поток ещё жив")
+            else:
+                self._stop_ev.clear()
+                worker = threading.Thread(target=self._loop, daemon=True)
+                self._thread = worker
+                worker.start()
         if warmup_polls > 0:
             import time as _t
-            deadline = _t.time() + timeout
-            while self.stats()["polls"] < warmup_polls and _t.time() < deadline:
-                _t.sleep(0.1)
+            try:
+                deadline_self = self._time() + timeout
+            except Exception:
+                deadline_self = None
+            deadline_real = _t.time() + timeout
+            _last_info = _t.time()
+            while self.stats()["polls"] < warmup_polls:
+                if _t.time() >= deadline_real:
+                    break
+                if deadline_self is not None:
+                    try:
+                        if self._time() >= deadline_self:
+                            break
+                    except Exception:
+                        pass
+                if _t.time() - _last_info >= 5.0:
+                    _last_info = _t.time()
+                    try:
+                        _n = self.stats()["polls"]
+                        print(f"...прогрев инференса: {_n}/{warmup_polls} кадров...",
+                              flush=True)
+                    except Exception:
+                        pass
+                _t.sleep(0.05)
         return self
 
-    def _loop(self):
-        while not self._stop_ev.is_set():
-            t0 = self._time()
+    def _finish_worker(self, me):
+        cb = None
+        with self._lock:
+            if self._thread is me:
+                self._thread = None
+            cb = self._on_stop
+        if cb is not None:
             try:
-                s = self.inner.poll()
+                cb()
             except Exception:
-                s = PointerSample(0, 0, False, None, "error", "gaze")
+                logging.getLogger(__name__).exception(
+                    "AsyncGaze on_stop failed")
+
+    def _loop(self):
+        me = threading.current_thread()
+        try:
+            while not self._stop_ev.is_set():
+                t0 = self._time()
+                try:
+                    s = self.inner.poll()
+                except Exception:
+                    s = PointerSample(0, 0, False, None, "error", "gaze")
+                    now = self._time()
+                    with self._lock:
+                        self._errors += 1
+                        if self._t0 is None:
+                            self._t0 = now
+                        self._prev, self._last = self._last, (s, now)
+                        self._polls += 1
+                        self._last_dur = now - t0
+                    try:
+                        import time as _t
+                        _t.sleep(0.01)
+                    except Exception:
+                        pass
+                    continue
+                now = self._time()
                 with self._lock:
-                    self._errors += 1
-            now = self._time()
-            with self._lock:
-                if self._t0 is None:
-                    self._t0 = now
-                self._prev, self._last = self._last, (s, now)
-                self._polls += 1
-                self._last_dur = now - t0
+                    if self._t0 is None:
+                        self._t0 = now
+                    self._prev, self._last = self._last, (s, now)
+                    self._polls += 1
+                    self._last_dur = now - t0
+        finally:
+            self._finish_worker(me)
 
     def poll(self):
         with self._lock:
@@ -293,12 +431,40 @@ class AsyncGaze:
         with self._lock:
             self._prev = None
             self._last = None
+            self._polls = 0
+            self._errors = 0
+            self._t0 = None
+            self._last_dur = 0.0
 
     def stop(self, timeout=2.0):
+        """Попросить воркер завершиться и дождаться его.
+
+        Возвращает True, если потока больше нет (остановлен), False —
+        если timeout истёк, а поток ещё жив. Живой поток сохраняется,
+        повторный start() в этом состоянии запрещён."""
+        with self._lock:
+            th = self._thread
+            if th is None:
+                return True
+            try:
+                alive = th.is_alive()
+            except Exception:
+                alive = False
+            if not alive:
+                self._thread = None
+                return True
         self._stop_ev.set()
-        th, self._thread = self._thread, None
-        if th is not None:
-            th.join(timeout=timeout)
+        th.join(timeout=timeout)
+        try:
+            alive = th.is_alive()
+        except Exception:
+            alive = False
+        with self._lock:
+            if not alive:
+                if self._thread is th:
+                    self._thread = None
+                return True
+            return False
 
     def stats(self):
         with self._lock:
@@ -307,7 +473,7 @@ class AsyncGaze:
             dur, err = self._last_dur, self._errors
             alive = self._thread is not None and self._thread.is_alive()
         now = self._time()
-        el = max(now - t0, 1e-6) if t0 else 0.0
+        el = max(now - t0, 1e-6) if t0 is not None else 0.0
         age = (now - last[1]) * 1000 if last else -1.0
         return {"polls": polls, "hz": polls / el if el else 0.0,
                 "age_ms": age, "last_ms": dur * 1000, "errors": err,

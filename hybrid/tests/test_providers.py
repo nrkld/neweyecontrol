@@ -7,8 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # корень Ramazan/
 
-from hybrid.providers import (AsyncGaze, AutoProvider, GazeProvider,
-                               MouseProvider, PointerSample, _predict)
+from hybrid.providers import (
+    AsyncGaze,
+    AutoProvider,
+    GazeProvider,
+    MouseProvider,
+    PointerSample,
+    _predict,
+)
 
 W, H = 1920, 1080
 
@@ -338,6 +344,90 @@ def test_auto_reset():
     auto.poll()
     auto.reset()
     assert auto._anchor is None and auto._last is None
+
+
+def test_async_stop_timeout_keeps_thread_and_blocks_restart():
+    import threading as _th
+    entered, unblock = _th.Event(), _th.Event()
+
+    class BlockingInner:
+        def poll(self):
+            entered.set()
+            assert unblock.wait(5)
+            return PointerSample(1, 2, True, None, "ok", "gaze")
+
+        def reset(self):
+            pass
+
+    stopped = []
+    ag = AsyncGaze(BlockingInner(), on_stop=lambda: stopped.append(1))
+    ag.start()
+    assert entered.wait(5)
+    assert ag.stop(timeout=0.05) is False
+    assert ag._thread is not None and ag._thread.is_alive()
+    assert ag.stats()["alive"] is True
+    try:
+        ag.start()
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("restart during stopping must raise")
+    finally:
+        unblock.set()
+        assert ag.stop(timeout=5.0) is True
+    assert stopped == [1]
+    assert ag.stop(timeout=0.05) is True
+    ag.start()
+    try:
+        assert ag.stats()["alive"] is True
+    finally:
+        ag.stop(timeout=5.0)
+
+
+def test_async_on_stop_runs_once_after_blocked_stop():
+    import threading as _th
+    import time as _t
+    entered, unblock = _th.Event(), _th.Event()
+
+    class BlockingInner:
+        def poll(self):
+            entered.set()
+            assert unblock.wait(5)
+            return PointerSample(0, 0, False, None, "error", "gaze")
+
+    calls = []
+    ag = AsyncGaze(BlockingInner(), on_stop=lambda: calls.append(1))
+    ag.start()
+    assert entered.wait(5)
+    assert ag.stop(timeout=0.02) is False
+    assert calls == []
+    unblock.set()
+    deadline = _t.time() + 5.0
+    while ag._thread is not None and ag._thread.is_alive() and _t.time() < deadline:
+        _t.sleep(0.02)
+    assert calls == [1]
+    assert ag.stop(timeout=1.0) is True
+
+
+def test_gaze_head_shift_warns_and_stays_valid(capsys):
+    # eye_w в dbg + calib_eye_w из профиля: варнинг один раз в 30с, сэмплы валидны
+    g, _, _, _ = _gaze([((0.5, 0.5), 0.9, {"eye_w": 20.0})], calib_eye_w=30.0)
+    s = g.poll()
+    assert s.valid and s.note == "ok", s
+    out = capsys.readouterr().out
+    assert "голова сместилась" in out, out
+    s2 = g.poll()  # троттл: повторный варнинг не печатаем
+    assert s2.valid
+    assert "голова сместилась" not in capsys.readouterr().out
+
+
+def test_gaze_no_eye_data_no_warning(capsys):
+    g, _, _, _ = _gaze([((0.5, 0.5), 0.9, {})], calib_eye_w=30.0)
+    assert g.poll().valid
+    assert capsys.readouterr().out == ""
+    g2, _, _, _ = _gaze([((0.5, 0.5), 0.9, {"eye_w": 30.0})], calib_eye_w=30.0)
+    assert g2.poll().valid  # глаз как на калибровке — тихо
+    assert capsys.readouterr().out == ""
 
 
 if __name__ == "__main__":

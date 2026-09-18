@@ -18,7 +18,8 @@ class WinkTracker:
     """Обёртка: gaze через inner-трекер + wink через EAR."""
 
     def __init__(self, inner=None, inner_name="l2cs",
-                 ear_ratio=0.7, hist_len=50, min_hist=15, cooldown_s=0.8):
+    ear_ratio=0.72, hist_len=30, min_hist=8, cooldown_s=0.35,
+    wink_need=1, wink_swap=False):
         from .facemesh import FaceTracker
         self._FaceTracker = FaceTracker
         if inner is None:
@@ -35,8 +36,12 @@ class WinkTracker:
         self.ear_ratio = float(ear_ratio)
         self.min_hist = int(min_hist)
         self.cooldown_s = float(cooldown_s)
+        self.wink_need = max(1, int(wink_need))
         self._prev_wink = None
         self._last_click_t = 0.0
+        self._cand = None
+        self._cand_n = 0
+        self.wink_swap = bool(wink_swap)
 
     @staticmethod
     def _mean(dq):
@@ -47,11 +52,23 @@ class WinkTracker:
         dbg = dict(dbg)
         ear_l = dbg.get("ear_l")
         ear_r = dbg.get("ear_r")
-        if (ear_l is None or ear_r is None) and self.ear_tracker is not None:
+        eye_w = dbg.get("eye_w")
+        if (ear_l is None or ear_r is None or eye_w is None) and self.ear_tracker is not None:
             try:
                 _, _, dbg2 = self.ear_tracker.process(bgr)
+                if not isinstance(dbg2, dict):
+                    dbg2 = {}
                 ear_l = dbg2.get("ear_l", ear_l)
                 ear_r = dbg2.get("ear_r", ear_r)
+                if eye_w is None:
+                    eye_w = dbg2.get("eye_w")
+            except Exception:
+                pass
+        # eye_w отдаём дальше всегда, когда есть: нужен детектору сдвига
+        # головы (facemesh кладёт сам; для unigaze/l2cs — из ear-трекера).
+        if eye_w is not None:
+            try:
+                dbg["eye_w"] = float(eye_w)
             except Exception:
                 pass
         wink = None
@@ -75,13 +92,22 @@ class WinkTracker:
                     wink = "left"
                 elif r_closed and not l_closed:
                     wink = "right"
+                if wink is not None and self.wink_swap:
+                    wink = "right" if wink == "left" else "left"
                 # оба закрыты = моргание, не клик
+                if wink == self._cand:
+                    self._cand_n += 1
+                else:
+                    self._cand = wink
+                    self._cand_n = 0 if wink is None else 1
+                fired = self._cand if self._cand is not None and \
+                    self._cand_n >= self.wink_need else None
                 now = time.monotonic()
-                if wink and wink != self._prev_wink and \
+                if fired and fired != self._prev_wink and \
                         (now - self._last_click_t) >= self.cooldown_s:
-                    dbg["wink"] = wink
+                    dbg["wink"] = fired
                     self._last_click_t = now
-                self._prev_wink = wink
+                self._prev_wink = fired
         return feat, conf, dbg
 
     def close(self):

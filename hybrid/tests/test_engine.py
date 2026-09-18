@@ -130,6 +130,7 @@ def _run(provider, targets, cursor, overlay, clock, **kw):
     kw.setdefault("sleep_fn", lambda s: None)
     kw.setdefault("time_fn", clock)
     kw.setdefault("max_iters", 3)
+    kw.setdefault("smooth", False)
     engine.run_loop(provider, targets=targets, cursor=cursor,
                     overlay=overlay, **kw)
 
@@ -203,8 +204,20 @@ def test_engine_dwell_clicks_snapped():
         clock.advance(0.2)
 
     _run(prov, FakeTargets([_ok_btn()]), cur, ov, clock, source="gaze",
-         dwell_s=0.5, max_iters=5, on_frame=hook)
+         dwell_click=True, dwell_s=0.5, max_iters=5, on_frame=hook)
     assert cur.clicks == [(150.0, 120.0, "left")], cur.clicks
+
+
+def test_engine_dwell_off_by_default():
+    cur, ov, clock = FakeCursor((0, 0)), FakeOverlay(), FakeClock()
+    prov = ScriptProvider([_gaze(90, 110)])
+
+    def hook(s, o):
+        clock.advance(0.2)
+
+    _run(prov, FakeTargets([_ok_btn()]), cur, ov, clock, source="gaze",
+         dwell_s=0.5, max_iters=5, on_frame=hook)
+    assert cur.clicks == [], cur.clicks
 
 
 def test_engine_dwell_suppressed_unsnapped():
@@ -215,7 +228,7 @@ def test_engine_dwell_suppressed_unsnapped():
         clock.advance(0.2)
 
     _run(prov, FakeTargets([_ok_btn()]), cur, ov, clock, source="gaze",
-         magnet=False, dwell_s=0.5, max_iters=5, on_frame=hook)
+         magnet=False, dwell_click=True, dwell_s=0.5, max_iters=5, on_frame=hook)
     assert cur.clicks == [], cur.clicks
 
 
@@ -238,6 +251,27 @@ def test_needs_calibration():
             {"screen_w": 1, "screen_h": 1, "tracker": "unigaze"}))
         r = engine.needs_calibration(home=home)
         assert r is not None and "1x1" in r, r
+
+
+def test_needs_calibration_feat_version():
+    import json
+    import tempfile
+    engine._ensure_repo_dir("EyeConnect-Ramazan", "eyeconnect")
+    from eyeconnect.gaze.normalize import FEATURE_VERSION
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        W, H = engine._wc.screen_size()
+        d = home / ".eyeconnect_hybrid"
+        d.mkdir()
+        (d / "gaze.npz").write_bytes(b"x")
+        (d / "gaze_meta.json").write_text(json.dumps(
+            {"screen_w": W, "screen_h": H, "tracker": "unigaze"}))
+        r = engine.needs_calibration("unigaze", home=home)
+        assert r is not None and "нормализации" in r, r  # старый профиль без feat_v
+        (d / "gaze_meta.json").write_text(json.dumps(
+            {"screen_w": W, "screen_h": H, "tracker": "unigaze",
+             "feat_v": FEATURE_VERSION}))
+        assert engine.needs_calibration("unigaze", home=home) is None
 
 
 def test_cli_check_smoke():

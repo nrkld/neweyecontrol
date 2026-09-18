@@ -1,2 +1,3 @@
 # Только Windows (UI Automation). На других ОС магнит не работает.
 uiautomation; sys_platform == 'win32'
+# Для тестов: pip install pytest

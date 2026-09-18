@@ -1,25 +1,30 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "plugin": [
+    "opencode-notify",
+    "opencode-pty",
+    "@tarquinen/opencode-dcp"
+  ],
   "lsp": {
     "pyright": {
-      "command": ["C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python311\\Scripts\\pyright-langserver.exe", "--stdio"],
+      "command": ["npx", "-y", "-p", "pyright", "pyright-langserver", "--stdio"],
       "extensions": [".py", ".pyi"]
     },
     "ruff": {
-      "command": ["C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python311\\Scripts\\ruff.exe", "server"],
+      "command": ["python", "-m", "ruff", "server"],
       "extensions": [".py", ".pyi"]
     }
   },
   "formatter": {
     "ruff": {
-      "command": ["C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python311\\Scripts\\ruff.exe", "format", "$FILE"],
+      "command": ["python", "-m", "ruff", "format", "$FILE"],
       "extensions": [".py", ".pyi"]
     }
   },
   "mcp": {
-    "playwright": {
+    "patchright": {
       "type": "local",
-      "command": ["C:\\Program Files\\nodejs\\npx.cmd", "-y", "@playwright/mcp"],
+      "command": ["npx", "-y", "patchright-mcp@latest"],
       "enabled": true
     },
     "context7": {
@@ -37,49 +42,36 @@
     },
     "github": {
       "type": "local",
-      "command": ["C:\\Program Files\\nodejs\\npx.cmd", "-y", "@modelcontextprotocol/server-github"],
-      "enabled": false,
+      "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+      "enabled": true,
       "environment": {
-        "GITHUB_PERSONAL_ACCESS_TOKEN": "{env:GITHUB_TOKEN}",
-        "NODE_TLS_REJECT_UNAUTHORIZED": "0",
-        "NPM_CONFIG_STRICT_SSL": "false"
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "{env:GITHUB_TOKEN}"
       }
     },
     "filesystem": {
       "type": "local",
-      "command": ["C:\\Program Files\\nodejs\\npx.cmd", "-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\<user>\\OneDrive\\Pictures\\Ramazan", "C:\\Users\\<user>\\.eyeconnect"],
-      "enabled": true,
-      "environment": {
-        "NODE_TLS_REJECT_UNAUTHORIZED": "0",
-        "NPM_CONFIG_STRICT_SSL": "false"
-      }
+      "command": [
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:\\Users\\<user>\\OneDrive\\Pictures\\Ramazan"
+      ],
+      "enabled": true
     },
     "fetch": {
       "type": "local",
-      "command": ["C:\\Program Files\\nodejs\\npx.cmd", "-y", "mcp-fetch"],
-      "enabled": true,
-      "environment": {
-        "NODE_TLS_REJECT_UNAUTHORIZED": "0",
-        "NPM_CONFIG_STRICT_SSL": "false"
-      }
+      "command": ["npx", "-y", "mcp-fetch"],
+      "enabled": true
     },
     "memory": {
       "type": "local",
-      "command": ["C:\\Program Files\\nodejs\\npx.cmd", "-y", "@modelcontextprotocol/server-memory"],
-      "enabled": true,
-      "environment": {
-        "NODE_TLS_REJECT_UNAUTHORIZED": "0",
-        "NPM_CONFIG_STRICT_SSL": "false"
-      }
+      "command": ["npx", "-y", "@modelcontextprotocol/server-memory"],
+      "enabled": true
     },
     "sequential-thinking": {
       "type": "local",
-      "command": ["C:\\Program Files\\nodejs\\npx.cmd", "-y", "@modelcontextprotocol/server-sequential-thinking"],
-      "enabled": true,
-      "environment": {
-        "NODE_TLS_REJECT_UNAUTHORIZED": "0",
-        "NPM_CONFIG_STRICT_SSL": "false"
-      }
+      "command": ["npx", "-y", "@modelcontextprotocol/server-sequential-thinking"],
+      "enabled": true
     }
   },
   "permission": {

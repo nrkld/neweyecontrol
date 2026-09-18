@@ -10,7 +10,7 @@ Upstream: https://github.com/Ahmednull/L2CS-Net (MIT, L2CS-Net, ICIP 2022).
 Pip-зависимости: torch, torchvision, safetensors, huggingface_hub.
 
 Выход — углы взгляда (pitch, yaw) в радианах на лицо. Для экрана нужна
-персональная калибровка 126 точек: фича [pitch, yaw] -> GazeRegressor/RBF
+персональная калибровка 25 точек: фича [pitch, yaw] -> GazeRegressor/RBF
 (как MacGaze: базовый вектор + RBF-персонализация поверх).
 
 Пример:
@@ -172,4 +172,21 @@ class L2CSTracker:
         return feat, best["score"], dbg
 
     def close(self):
-        self.detector = None
+        # Освободить VRAM (см. unigaze_backend.close): повторная калибровка
+        # в одном процессе иначе копит память.
+        for _attr in ("detector", "fa", "model"):
+            try:
+                setattr(self, _attr, None)
+            except Exception:
+                pass
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass

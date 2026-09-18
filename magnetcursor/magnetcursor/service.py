@@ -11,9 +11,9 @@ import time
 _IS_WIN = sys.platform == "win32"
 
 from . import config as C
+from .overlay import NullOverlay, Overlay
 from .snap import MagnetSnap
 from .targets import TargetCache, foreground_hwnd
-from .overlay import Overlay, NullOverlay
 
 
 # Фаза 1 (hybrid cursor-core): канон курсора — hybrid/win_cursor.py.
@@ -26,8 +26,8 @@ def _load_hybrid_cursor():
     except ImportError:
         pass
     try:
-        from pathlib import Path as _Path
         import sys as _sys
+        from pathlib import Path as _Path
         for _p in _Path(__file__).resolve().parents:
             if (_p / "hybrid" / "__init__.py").exists():
                 if str(_p) not in _sys.path:
@@ -134,11 +134,15 @@ def main():
         ov = NullOverlay()
     on = True
     last_key = 0.0
+    f9_down = False
     shown = None
     hinted_browser = False
     next_hint_check = 0.0
     next_count_push = 0.0
     last_set = get_pos()  # куда МЫ поставили курсор (отличие = движение пользователя)
+    last_fg_seen = 0  # последний обработанный фокус: сброс — один раз на смену,
+    # а не каждый кадр, пока фоновый поток доходит по UIA (иначе шторм
+    # reset+clear+request_refresh 60 раз/с и магнит мёртв 1-2с после Alt-Tab)
     cooldown_until = 0.0
     print(f"Magnet ON (F9 toggle, F12 quit). capture={CAPTURE_RADIUS} release={RELEASE_RADIUS}")
     ov.set_state(True)
@@ -154,7 +158,8 @@ def main():
                     action = None
                 if action == "quit":
                     break
-                if ((pressed(VK_F9) or action == "toggle") and now - last_key > 0.4):
+                f9 = bool(pressed(VK_F9))
+                if (((f9 and not f9_down) or action == "toggle") and now - last_key > 0.4):
                     on = not on
                     snap.reset()
                     ov.set_target(None)
@@ -163,6 +168,7 @@ def main():
                     print("Magnet", "ON" if on else "OFF")
                     last_key = now
                     last_set = get_pos()
+                f9_down = f9
                 if on:
                     x, y = get_pos()
                     user_moved = math.hypot(x - last_set[0], y - last_set[1])
@@ -175,7 +181,8 @@ def main():
                         fg = foreground_hwnd()
                     except Exception:
                         fg = 0
-                    if fg and fg != cache.last_fg:
+                    if fg and getattr(cache, "supported", True) and fg != last_fg_seen:
+                        last_fg_seen = fg
                         snap.reset()
                         cache.clear()
                         cache.request_refresh()
@@ -184,13 +191,15 @@ def main():
                         last_set = (x, y)
                     if now >= next_hint_check:
                         next_hint_check = now + 5.0
-                        if (not hinted_browser and cache.last_is_browser
-                                and cache.last_weblinks <= 1):
-                            hinted_browser = True
-                            print("BROWSER: stranitsa ne vidna (net ssylok). "
-                                  "Zakroy Chrome/Edge i zapusti raz s flagom "
-                                  "--force-renderer-accessibility (mozhno dobavit v yarlyk), "
-                                  "Firefox rabotaet srazu.")
+                        if cache.last_is_browser and cache.last_weblinks <= 1:
+                            if not hinted_browser:
+                                hinted_browser = True
+                                print("BROWSER: stranitsa ne vidna (net ssylok). "
+                                      "Zakroy Chrome/Edge i zapusti raz s flagom "
+                                      "--force-renderer-accessibility (mozhno dobavit v yarlyk), "
+                                      "Firefox rabotaet srazu.")
+                        else:
+                            hinted_browser = False
                     if now < cooldown_until:
                         last_set = (x, y)  # пауза после вырывания — не трогаем
                     else:
@@ -208,7 +217,7 @@ def main():
                                 last_set = (sx, sy)
                             else:
                                 last_set = (x, y)
-                            key = (t.left, t.top, t.right, t.bottom) if t else None
+                            key = (int(t.left), int(t.top), int(t.right), int(t.bottom)) if t else None
                             if key != shown:
                                 shown = key
                                 ov.set_target(key)
@@ -221,7 +230,17 @@ def main():
                 # одна ошибка кадра не должна убивать сервис — пишем в лог
                 try:
                     import traceback
-                    with open(_crash_log(), "a", encoding="utf-8") as f:
+                    try:
+                        _crash_log().parent.mkdir(parents=True, exist_ok=True)
+                    except Exception:
+                        pass
+                    lp = _crash_log()
+                    try:
+                        if lp.exists() and lp.stat().st_size > 1000000:
+                            lp.write_text("", encoding="utf-8")
+                    except Exception:
+                        pass
+                    with open(lp, "a", encoding="utf-8") as f:
                         f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + repr(ex) + "\n")
                         traceback.print_exc(file=f)
                 except Exception:

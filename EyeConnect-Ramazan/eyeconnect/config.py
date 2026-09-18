@@ -1,22 +1,22 @@
 """EyeConnect shared config (дока разд. 4-6)."""
+import os
 from pathlib import Path
 
 # Видео
 FRAME_W, FRAME_H = 640, 480
-CAM_INDEX = 0
+CAM_INDEX = 1
 FPS_TARGET = 30
 
 # MediaPipe
 MP_MIN_CONF = 0.5
 MP_LOST_CONF = 0.3
 
-# Калибровка: только плотная сетка 126 равноудалённых точек (~4 мин),
-# settle 0.8с, 0.4с усреднение. Других сеток нет.
-CALIB_POINTS = 126
+# Калибровка: 25 основных точек на самом краю (углы включены), 0.1с захват
+CALIB_POINTS = 25
 CALIBDWELL_S = 1.5
 # Рисерч: Ridge -20% MSE vs poly; плотная сетка точнее на краях, Ridge есть чем кормиться;
 # smooth-pursuit 0.91° но дольше; drift-коррекция 7 точек каждые N проб (15с).
-CALIB_MARGIN = 0.035  # точки почти у краёв
+CALIB_MARGIN = 0.0  # точки на самом краю экрана (углы тоже)
 CALIB_SETTLE_S = 0.8  # игнор после смены точки (саккада) — идея Hannibal730 delay<per-point
 CALIB_AVG_S = 0.4
 EDGE_WEIGHT = 1.5
@@ -39,5 +39,9 @@ PROFILE_DIR = Path.home() / ".eyeconnect"
 
 def ensure_profile_dir() -> Path:
     """Создать ~/.eyeconnect лениво (без побочек на import)."""
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(PROFILE_DIR, 0o700)
+    except Exception:
+        pass
     return PROFILE_DIR

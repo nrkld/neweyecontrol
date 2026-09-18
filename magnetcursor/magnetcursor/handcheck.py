@@ -10,7 +10,8 @@ import ctypes
 import time
 from collections import Counter
 
-from .service import get_pos, pressed, VK_F12, CAPTURE_RADIUS
+from .config import MAGNET_RELEASE as RELEASE_RADIUS
+from .service import VK_F12, _set_dpi_aware, get_pos, pressed
 from .targets import TargetCache
 
 IDC_HAND = 32649
@@ -37,6 +38,8 @@ def cursor_is_hand():
 
 
 def fg_name():
+    # COM нужен именно в этом потоке: без CoInitialize GetForegroundControl
+    # всегда бросает и отчёт заполняется "?".
     try:
         import uiautomation as auto
         w = auto.GetForegroundControl()
@@ -50,7 +53,17 @@ def _report_path():
     return C.PROFILE_DIR / "handcheck_report.txt"
 
 
+def _near_target(targets, x, y, radius):
+    r2 = radius ** 2
+    return any(max(t.left - x, 0, x - t.right) ** 2
+               + max(t.top - y, 0, y - t.bottom) ** 2 <= r2 for t in targets)
+
+
 def _write_report(misses):
+    try:
+        _report_path().parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     lines = [time.strftime("Handcheck otchyot %Y-%m-%d %H:%M:%S"), ""]
     if not misses:
         lines.append("promahov net — vsyo, chto dayot ruku, magnit vidit")
@@ -62,6 +75,15 @@ def _write_report(misses):
 
 
 def main():
+    _set_dpi_aware()
+    # COM-инициализация главного потока для UIA-вызовов fg_name()
+    # (фоновый TargetCache делает это сам через UIAutomationInitializerInThread).
+    _coinit = False
+    try:
+        ctypes.windll.ole32.CoInitialize(None)
+        _coinit = True
+    except Exception:
+        pass
     cache = TargetCache(interval=0.5)
     cache.start()
     misses = Counter()
@@ -75,9 +97,7 @@ def main():
             if not cursor_is_hand():
                 continue
             x, y = get_pos()
-            near = any(max(t.left - x, 0, x - t.right) ** 2
-                       + max(t.top - y, 0, y - t.bottom) ** 2 <= CAPTURE_RADIUS ** 2
-                       for t in cache.get())
+            near = _near_target(cache.get(), x, y, RELEASE_RADIUS)
             if not near:
                 key = (fg_name(), x // 100 * 100, y // 100 * 100)
                 misses[key] += 1
@@ -86,6 +106,11 @@ def main():
                     print(f"promah: {key[0]} @~({key[1]},{key[2]})")
     finally:
         cache.stop()
+        if _coinit:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
     print("=== IT OG PROM AHOV ===")
     for (app, gx, gy), n in misses.most_common(20):
         print(f"{n}x {app} @~({gx},{gy})")

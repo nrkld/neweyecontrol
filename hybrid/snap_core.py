@@ -34,7 +34,8 @@ class Target:
 class MagnetSnap:
     def __init__(self, capture_radius=120.0, release_radius=180.0,
                  flick_px=45.0, away_frames=3):
-        assert release_radius >= capture_radius, "выход должен быть >= входа"
+        if not release_radius >= capture_radius:
+            raise ValueError("выход должен быть >= входа")
         self.cap = capture_radius
         self.rel = release_radius
         self.flick_px = flick_px      # резкий рывок за кадр = сразу отпустить
@@ -52,7 +53,15 @@ class MagnetSnap:
         """-> (sx, sy, target|None, snapped: bool)."""
         # 1) держим текущую цель, пока не вышли за release-радиус
         if self.current is not None:
-            if self.current.dist_to_rect(x, y) <= self.rel:
+            if targets:
+                match = None
+                for t in targets:
+                    if math.hypot(t.cx - self.current.cx,
+                                   t.cy - self.current.cy) <= 2.0:
+                        match = t
+                        break
+                self.current = match
+            if self.current is not None and self.current.dist_to_rect(x, y) <= self.rel:
                 t = self.current
                 return t.cx, t.cy, t, True
             self.current = None
@@ -60,7 +69,7 @@ class MagnetSnap:
         best, best_d = None, self.cap
         for t in targets:
             d = t.dist_to_rect(x, y)
-            if d <= best_d:
+            if d <= self.cap and (best is None or d < best_d):
                 best, best_d = t, d
         if best is not None:
             self.current = best
@@ -79,7 +88,9 @@ class MagnetSnap:
         if user_moved >= self.flick_px:
             return True
         d = math.hypot(x - self.current.cx, y - self.current.cy)
-        if d > self._d_prev + 2.0 and user_moved > 3.0:
+        if user_moved <= 1.0:
+            self._away_streak = 0
+        elif d > self._d_prev + 2.0 and user_moved > 3.0:
             self._away_streak += 1
         elif d < self._d_prev - 2.0:
             self._away_streak = 0
@@ -91,5 +102,8 @@ def make_snap(source="mouse", **overrides):
     """MagnetSnap из пресета hybrid.config (source: mouse|gaze)."""
     from .config import get_preset
     p = get_preset(source)
+    unknown = sorted(set(overrides) - set(p))
+    if unknown:
+        raise ValueError(f"неизвестные ключи снапа: {unknown}")
     p.update(overrides)
     return MagnetSnap(p["capture"], p["release"], p["flick"], p.get("away_frames", 3))

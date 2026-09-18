@@ -70,11 +70,11 @@ class UniGazeTracker:
 
     def __init__(self, model_name: str = "unigaze_h14_joint",
                  device: str = "auto", conf_thr: float = 0.5,
-                 det_interval: int = 3, det_width: int = 400,
+                 det_interval: int = 6, det_width: int = 320,
                  warmup: bool = True):
         import torch
-        import face_alignment
         from unigaze import load as unigaze_load
+
         from .l2cs_backend import _ensure_imports as _l2cs_imports
 
         self._torch = torch
@@ -93,10 +93,19 @@ class UniGazeTracker:
             _fa.LandmarksType.TWO_D, flip_input=False,
             device=str(self.device), compile=False)
 
+        try:
+            self._torch.backends.cudnn.allow_tf32 = True
+            self._torch.backends.cuda.matmul.allow_tf32 = True
+        except Exception:
+            pass
         print(f"[unigaze] загрузка {model_name} (веса ~2.5ГБ, HF-кэш)...",
               flush=True)
         self.model_name = model_name
         self.model = unigaze_load(model_name, device=str(self.device))
+        try:
+            self.model.eval()
+        except Exception:
+            pass
 
         self.conf_thr = float(conf_thr)
         self._det_interval = max(1, int(det_interval))
@@ -190,9 +199,16 @@ class UniGazeTracker:
                 self.fa.get_landmarks(img)
             except Exception:
                 pass
-            with self._torch.no_grad():
+            with self._torch.inference_mode():
                 fake = self._torch.randn(1, 3, _ROI, _ROI).to(self.device)
-                self.model(fake)
+                if self.device.type == "cuda":
+                    try:
+                        with self._torch.autocast(device_type="cuda", dtype=self._torch.float16):
+                            self.model(fake)
+                    except Exception:
+                        self.model(fake)
+                else:
+                    self.model(fake)
             if self.device.type == "cuda":
                 self._torch.cuda.synchronize()
         except Exception as e:
@@ -243,8 +259,16 @@ class UniGazeTracker:
             rgb224, R = norm
             if rgb224 is None:
                 continue
-            with self._torch.no_grad():
-                ret = self.model(self._to_tensor(rgb224))
+            with self._torch.inference_mode():
+                inp = self._to_tensor(rgb224)
+                if self.device.type == "cuda":
+                    try:
+                        with self._torch.autocast(device_type="cuda", dtype=self._torch.float16):
+                            ret = self.model(inp)
+                    except Exception:
+                        ret = self.model(inp)
+                else:
+                    ret = self.model(inp)
                 py = np.asarray(
                     ret["pred_gaze"][0].detach().float().cpu()).reshape(2)
             # денормализация в камерную систему
@@ -273,8 +297,22 @@ class UniGazeTracker:
         return feat, best["score"], dbg
 
     def close(self):
-        self.detector = None
+        # Освободить VRAM (модель ~2.5ГБ): повторная калибровка в одном
+        # процессе иначе копит память. None вместо del — process() после
+        # close честно вернёт (None, 0.0, {}), а не AttributeError.
+        for _attr in ("detector", "fa", "model"):
+            try:
+                setattr(self, _attr, None)
+            except Exception:
+                pass
         try:
-            del self.model
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         except Exception:
             pass
